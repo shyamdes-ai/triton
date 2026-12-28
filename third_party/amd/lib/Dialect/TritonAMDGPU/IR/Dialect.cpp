@@ -580,24 +580,28 @@ bool groupSharesSingleScale(const LinearLayout &scaleLL, StringAttr kRegister,
 // A v_cvt_scalef32 group converts `groupSize` register-consecutive values with
 // a single intrinsic. Check that those values are consecutive along one tensor
 // axis, and that the thread holds whole groups.
-LogicalResult verifyRegisterConsecutiveGroups(Operation *op,
-                                              RankedTensorType type,
-                                              int64_t groupSize) {
+LogicalResult verifyRegisterConsecutiveGroups(
+    RankedTensorType type, int64_t groupSize,
+    function_ref<InFlightDiagnostic()> emitError = nullptr) {
   assert(llvm::isPowerOf2_64(groupSize));
   if (!type.getEncoding())
     return success();
-  if (gpu::getUniqueElemsPerThread(type) % groupSize != 0)
-    return op->emitOpError() << "requires a multiple of " << groupSize
-                             << " unique values per thread";
+  if (gpu::getUniqueElemsPerThread(type) % groupSize != 0) {
+    if (emitError)
+      emitError() << "requires a multiple of " << groupSize
+                  << " unique values per thread";
+    return failure();
+  }
 
   auto notConsecutive = [&]() {
-    return op->emitOpError()
-           << "requires groups of " << groupSize
-           << " register-consecutive values along one tensor axis";
+    if (emitError)
+      emitError() << "requires groups of " << groupSize
+                  << " register-consecutive values along one tensor axis";
+    return failure();
   };
 
   LinearLayout layout = gpu::toLinearLayout(type);
-  auto kRegister = StringAttr::get(op->getContext(), "register");
+  auto kRegister = StringAttr::get(type.getContext(), "register");
   if (layout.getInDimSizeLog2(kRegister) < llvm::Log2_64(groupSize))
     return notConsecutive();
 
@@ -1259,7 +1263,8 @@ LogicalResult ScaledUpcastFp4Op::verify() {
     return success();
   if (failed(verifyScaledUpcastScaleType(*this, scaleTy, *features)))
     return failure();
-  return verifyRegisterConsecutiveGroups(*this, outputTy, /*groupSize=*/8);
+  return verifyRegisterConsecutiveGroups(outputTy, /*groupSize=*/8,
+                                         [&]() { return emitOpError(); });
 }
 
 Attribute ScaledUpcastFp4Op::inferDstEncoding(unsigned opIdx,
@@ -1287,6 +1292,11 @@ Attribute ScaledUpcastFp4Op::inferDstEncoding(unsigned opIdx,
 
 Attribute ScaledUpcastFp4Op::inferSrcEncoding(unsigned opIdx,
                                               Attribute dstEnc) {
+  // A dot operand layout can split the register groups used by the upcast.
+  if (getScaledUpcastTarget(*this) &&
+      failed(verifyRegisterConsecutiveGroups(
+          getOutput().getType().cloneWithEncoding(dstEnc), /*groupSize=*/8)))
+    return {};
   // The layout of scale is either identical to the output or a quotient along
   // the scaled axis (compact scales).
   if (opIdx == 1) {
@@ -1406,8 +1416,8 @@ LogicalResult ScaledUpcastFp8Op::verify() {
           verifyScaledUpcastScaleType(*this, getScale().getType(), *features)))
     return failure();
   int64_t groupSize = features->supportsCvtPkScalePk8() ? 8 : 4;
-  return verifyRegisterConsecutiveGroups(*this, getOutput().getType(),
-                                         groupSize);
+  return verifyRegisterConsecutiveGroups(getOutput().getType(), groupSize,
+                                         [&]() { return emitOpError(); });
 }
 
 LogicalResult ScaledDowncastFp8Op::verify() {

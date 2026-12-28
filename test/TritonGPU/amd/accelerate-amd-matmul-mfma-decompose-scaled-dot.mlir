@@ -138,3 +138,27 @@ module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.targ
     tt.return
   }
 }
+
+// -----
+
+#blocked = #ttg.blocked<{sizePerThread = [1, 1], threadsPerWarp = [1, 64], warpsPerCTA = [4, 1], order = [1, 0]}>
+#a = #ttg.dot_op<{opIdx = 0, parent = #blocked}>
+#b = #ttg.dot_op<{opIdx = 1, parent = #blocked}>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "hip:gfx950", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: @chained_dot_scaled_fp4
+  tt.func public @chained_dot_scaled_fp4(
+      %a: tensor<64x64xbf16, #a>, %b: tensor<64x64xbf16, #b>,
+      %w: tensor<32x64xi8, #blocked>, %s: tensor<64x2xi8, #blocked>,
+      %out: tensor<64x64x!tt.ptr<f32>, #blocked>) {
+    // The second dot uses kWidth = 4, but the FP4 upcast needs groups of eight.
+    // CHECK: %[[UP:.+]] = amdg.scaled_upcast_fp4
+    // CHECK: %[[RHS:.+]] = ttg.convert_layout %[[UP]]
+    // CHECK: tt.dot %{{.*}}, %[[RHS]],
+    %zero = arith.constant dense<0.0> : tensor<64x64xf32, #blocked>
+    %dot = tt.dot %a, %b, %zero : tensor<64x64xbf16, #a> * tensor<64x64xbf16, #b> -> tensor<64x64xf32, #blocked>
+    %lhs = arith.truncf %dot : tensor<64x64xf32, #blocked> to tensor<64x64xbf16, #blocked>
+    %result = tt.dot_scaled %lhs, %w scale %s, %zero lhs = bf16 rhs = e2m1 {fastMath = false} : tensor<64x64xbf16, #blocked> * tensor<32x64xi8, #blocked>, tensor<64x2xi8, #blocked> -> tensor<64x64xf32, #blocked>
+    tt.store %out, %result : tensor<64x64x!tt.ptr<f32>, #blocked>
+    tt.return
+  }
+}
